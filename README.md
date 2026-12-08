@@ -481,6 +481,39 @@ python3 ~/.local/share/tailmon/gate.py revoke <sha256>
 Your normal key keeps working for your own logins, and `mount` still uses it: SFTP gives access to all
 files, which a gate can't narrow down. Windows hosts have no gate yet and keep the normal key.
 
+### Same version everywhere
+
+`tailmon --version` prints this tailmon's version. `tailmon version` asks every online Linux and macOS host,
+this one included, which tailmon it has installed (the one its login shell finds, else `~/.local/bin/tailmon`):
+
+```
+$ tailmon version
+tailmon 1.1 (/home/me/TailScale-Monitor/tailmon.py)
+laptop           1.1
+server-1         1.0    older
+server-2         -      not installed (no tailmon on the login PATH or in ~/.local/bin)
+```
+
+It exits with status 1 when a host differs, so it can run from cron. Copies from before 1.0 show as
+`older than 1.0 (no --version)`.
+
+## Versioning
+
+tailmon's version is `X.Y`, in `__version__` at the top of `tailmon.py`, and each release is tagged `vX.Y`.
+
+- **X**, the major version, goes up when a change breaks compatibility: a subcommand or option is removed or
+  renamed or its meaning changes, a config key in `~/.config/tailmon.json` must be edited, the `--json` or
+  `--log` output changes in a way that breaks its readers, or hosts must re-run `tailmon gate install` (the
+  gate's protocol changed). Y then restarts at 0: 1.4 → 2.0.
+- **Y**, the minor version, goes up for every other change: new subcommands, options or fields, fixes,
+  speedups, documentation. 1.4 → 1.5.
+
+A change to one of the scripts sent to the hosts (probe, file tool, volume, htop) is minor, but gated hosts
+must approve it once with `tailmon gate approve`.
+
+Bump the version in the commit that makes the change; the commit message says what broke when X goes up.
+Run the same version on every machine: `tailmon version` shows the ones that differ.
+
 ## Configuration
 
 Optional, in `~/.config/tailmon.json`. Any key you set overrides the built-in default:

@@ -1,4 +1,4 @@
-.TH TAILMON 1 "October 2026" "tailmon" "User Commands"
+.TH TAILMON 1 "December 2026" "tailmon 1.0" "User Commands"
 .SH NAME
 tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Tailscale tailnet
 .SH SYNOPSIS
@@ -111,6 +111,13 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .IR N ]
 .RB [ \-\-json ]
 .br
+.B tailmon version
+.RB [ \-\-hosts
+.IR LIST ]
+.RB [ \-\-json ]
+.br
+.B tailmon \-\-version
+.br
 .B tailmon completion
 .BR zsh | bash
 .br
@@ -144,12 +151,19 @@ The
 and
 .B grep
 subcommands use the same mechanism to find files by name, or lines by content,
-on all online Linux peers at once.
+on all online Linux and macOS peers at once.
 The
 .B mount
 subcommand mounts every peer's filesystem under one local directory with
 .BR sshfs (1).
 .SH OPTIONS
+.TP
+.B \-\-version
+Print tailmon's version
+.RI ( X.Y ,
+see
+.BR VERSIONING )
+and exit.
 .TP
 .BR \-w ", " \-\-watch " " \fISEC\fR
 Live view, refreshed every
@@ -683,6 +697,24 @@ Fixes to list per machine below its target. Default 5.
 .TP
 .B \-\-json
 Print the full results.
+.SS "version"
+Print this tailmon's version, then the one each online Linux and macOS host has installed, this one
+included: the
+.B tailmon
+its login shell finds, else
+.IR ~/.local/bin/tailmon .
+A host with another version is shown as
+.B older
+or
+.BR newer ;
+a copy from before 1.0 as
+.BR "older than 1.0 (no \-\-version)" .
+.TP
+.BI \-\-hosts " LIST"
+Only these hosts.
+.TP
+.B \-\-json
+Print JSON.
 .SS "completion zsh|bash"
 Print a completion script, so that
 .B tailmon
@@ -926,6 +958,30 @@ Connections use
 so key\-based, non\-interactive access is required.
 .SH EXIT STATUS
 A snapshot exits with status 3 when a temperature sensor is at or above its limit, 0 otherwise.
+.B tailmon version
+exits with status 1 when a host has another version or can't be read.
+.SH VERSIONING
+tailmon's version is
+.IR X.Y ,
+and each release is tagged
+.BR v \fIX.Y\fR.
+.I X
+goes up when a change breaks compatibility: a subcommand or option is removed, renamed or changes meaning, a
+configuration key must be edited, the
+.B \-\-json
+or
+.B \-\-log
+output changes in a way that breaks its readers, or hosts must re\-run
+.BR "tailmon gate install" ;
+.I Y
+then restarts at 0.
+.I Y
+goes up for every other change: new features, options or fields, fixes.
+A changed host script is minor, but gated hosts approve it once with
+.BR "tailmon gate approve" .
+Run the same version on every machine;
+.B tailmon version
+lists those that differ.
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR
@@ -1004,6 +1060,15 @@ The usual live view with the FLOWS section at the bottom.
 .TP
 .B tailmon search /var/log \-\-name \(aq*.log\(aq
 Find log files on every peer.
+.TP
+.B tailmon search Marques \-i
+Files and directories whose name contains
+.B marques
+in any case, under each host's home directory.
+.TP
+.B tailmon search Marques \-i \-\-live
+The same, showing the first 5 results as they come; all of them go to a log in
+.IR ~/.cache/tailmon/ .
 .TP
 .B tailmon grep \(aqERROR|WARN\(aq /var/log \-i
 Grep file contents across the tailnet.

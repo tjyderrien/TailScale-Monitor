@@ -19,6 +19,7 @@ the local machine is probed directly.
     tailmon.py flows -w 2         live traffic between the hosts (also: tailmon.py -w 1 --flows)
     tailmon.py htop               web page with an htop of every host, on http://localhost:8766/
     tailmon.py sharpness          score every machine for remote work (BorderlineComputing's env-sharpness)
+    tailmon.py version            the tailmon each host has installed, to keep them all on the same version
 """
 import argparse
 import base64
@@ -36,6 +37,10 @@ import subprocess
 import sys
 import threading
 import time
+
+# X.Y: X goes up when a change breaks compatibility (an option, subcommand, config key, output format or the
+# gate protocol changes or goes away), Y for everything else; Y restarts at 0. See "Versioning" in README.md.
+__version__ = "1.0"
 
 CONFIG_PATH = os.path.expanduser("~/.config/tailmon.json")
 DEFAULT_CONFIG = {
@@ -3991,6 +3996,7 @@ _tailmon() {
         'gate:let each host approve the scripts tailmon runs on it'
         'tasks:the Todoist tasks each host ran'
         'sharpness:score every machine for remote work'
+        'version:the tailmon version each host has installed'
         'completion:print a shell completion script'
     )
     if (( CURRENT == 2 )) && [[ $words[2] != -* ]]; then
@@ -4002,7 +4008,7 @@ _tailmon() {
             '--json[print a JSON snapshot and exit]' '--log[append each sample to FILE]:file:_files' \
             '--hosts[comma-separated hostnames]:hosts:_tailmon_hosts' \
             '--quiet[do not draw the table]' '--alert[command run when a temperature is too high]:command' \
-            '(-h --help)'{-h,--help}'[show help]'
+            '--version[print the version]' '(-h --help)'{-h,--help}'[show help]'
         return
     fi
     local cmd=$words[2]
@@ -4014,6 +4020,8 @@ _tailmon() {
                  '--hidden[include hidden files]' '--proc[also walk into /proc]' '--boom[disable the loop guard]'
                  '--json[print JSON]' '--timeout[give up on a host after SEC seconds]:seconds'
                  '*'{-v,--verbose}'[per-host summary; -vv: progress]'
+                 '--live[show results while searching]' '--top[results kept on screen with --live]:N'
+                 '--log[append every result to FILE]:file:_files'
                  '(-i --ignore-case)'{-i,--ignore-case}'[ignore case]')
         if [[ $cmd == search ]]; then
             _arguments $common '--name[filename glob]:glob' '1:root directory on each host:_files -/'
@@ -4043,6 +4051,8 @@ _tailmon() {
             '--servers[machines each one is checked against]:hosts:_tailmon_hosts' \
             '--offline[skip the network checks]' '(-n --fixes)'{-n,--fixes}'[fixes listed per machine]:N' \
             '--json[print JSON]' ;;
+    version)
+        _arguments $common '--json[print JSON]' ;;
     completion)
         _arguments '1:shell:(zsh bash)' ;;
     esac
@@ -4066,12 +4076,12 @@ _tailmon() {
         return
     fi
     if (( COMP_CWORD == 1 )); then
-        words="search grep volume serve mount umount gate tasks sharpness completion"
-        [[ $cur == -* ]] && words="-w --watch --json --log --hosts --quiet --alert --help"
+        words="search grep volume serve mount umount gate tasks sharpness version completion"
+        [[ $cur == -* ]] && words="-w --watch --json --log --hosts --quiet --alert --version --help"
     else
         case ${COMP_WORDS[1]} in
-        search) words="--name -i --ignore-case --hosts --exclude --max-results --hidden --proc --boom --json --timeout -v --verbose --help" ;;
-        grep) words="--fixed-strings -i --ignore-case --hosts --exclude --max-results --hidden --proc --boom --json --timeout -v --verbose --help" ;;
+        search) words="--name -i --ignore-case --hosts --exclude --max-results --hidden --proc --boom --json --timeout --live --top --log -v --verbose --help" ;;
+        grep) words="--fixed-strings -i --ignore-case --hosts --exclude --max-results --hidden --proc --boom --json --timeout --live --top --log -v --verbose --help" ;;
         volume) words="mute unmute toggle +5 -5 --hosts --exclude --json --help" ;;
         serve) words="--bind --port --token --hosts --exclude --help" ;;
         mount) words="--root --path --hosts --json --help" ;;
@@ -4086,6 +4096,69 @@ _tailmon() {
 }
 complete -o default -F _tailmon tailmon
 '''
+
+
+VERSION_CMD = ('exec "${SHELL:-sh}" -lc \'t=$(command -v tailmon) || t=$HOME/.local/bin/tailmon; '
+               'exec "$t" --version\' </dev/null')
+
+
+def installed_version(node, cfg, is_self=False):
+    """`tailmon --version` of the tailmon a host's login shell finds (else ~/.local/bin/tailmon), which is not
+    necessarily the one running here: (version or None, note)."""
+    cmd = ["sh", "-c", VERSION_CMD] if is_self else ssh_base(node, cfg) + [VERSION_CMD]
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+    m = re.match(r"tailmon (\d+\.\d+)\s*$", r.stdout.strip())
+    if m:
+        return m.group(1), ""
+    if r.returncode == 255 and not is_self:
+        raise RuntimeError(ssh_error(r.stderr.splitlines(), r.returncode, 160))
+    if r.returncode in (126, 127):  # not on the PATH, and nothing executable in ~/.local/bin either
+        return None, "not installed (no tailmon on the login PATH or in ~/.local/bin)"
+    if "unrecognized arguments: --version" in r.stderr:
+        return None, "older than 1.0 (no --version)"
+    return None, "unreadable: " + ssh_error(r.stderr.splitlines(), r.returncode, 120)
+
+
+def version_main(argv):
+    ap = argparse.ArgumentParser(
+        prog="tailmon version",
+        description="Print this tailmon's version, then the one each online Linux and macOS host has installed, "
+                    "this one included (`tailmon --version` there, else ~/.local/bin/tailmon). Exits with status 1 "
+                    "if a host differs from this tailmon or can't be read.")
+    ap.add_argument("--hosts", help="comma-separated Tailscale hostnames (default: every online Linux and macOS host)")
+    ap.add_argument("--json", action="store_true", help="print JSON")
+    a = ap.parse_args(argv[1:])
+    cfg = load_config()
+    only = set(x for x in a.hosts.split(",") if x) if a.hosts else None
+    targets, _ = targets_for(cfg, only, oses=FILE_OSES)
+
+    def one(node, is_self):
+        return installed_version(node, cfg, is_self)
+
+    rows = []
+    with cf.ThreadPoolExecutor(max_workers=16) as ex:
+        futs = [(n, ex.submit(one, n, s)) for n, s in targets]
+        for n, f in sorted(futs, key=lambda x: x[0]["name"]):
+            try:
+                v, note = f.result()
+                rows.append({"host": n["name"], "version": v, "note": note})
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                rows.append({"host": n["name"], "version": None, "error": str(e)})
+    if a.json:
+        print(json.dumps({"version": __version__, "hosts": rows}, indent=2))
+    else:
+        print("tailmon %s (%s)" % (__version__, os.path.realpath(__file__)))
+        for r in rows:
+            same = r["version"] == __version__
+            text = r["version"] or "-"
+            note = r.get("error") or r.get("note") or ""
+            if r["version"] and not same:
+                note = (note + "; " if note else "") + ("newer" if tuple(map(int, r["version"].split("."))) >
+                                                         tuple(map(int, __version__.split("."))) else "older")
+            print("%-16s %s %s" % (r["host"], c("%-6s" % text, 0 if same else 100 if r.get("error") else 80), note))
+    if any(r["version"] != __version__ for r in rows):
+        sys.exit(1)
 
 
 def completion_main(argv):
@@ -4119,6 +4192,8 @@ def main():
         return tasks_main(sys.argv[1:])
     if len(sys.argv) > 1 and sys.argv[1] == "sharpness":
         return sharpness_main(sys.argv[1:])
+    if len(sys.argv) > 1 and sys.argv[1] == "version":
+        return version_main(sys.argv[1:])
     flows_only = sys.argv[1:2] == ["flows"]
     argv = sys.argv[2:] if flows_only else sys.argv[1:]
     if flows_only:
@@ -4132,6 +4207,7 @@ def main():
                              "every sample; `tailmon flows` shows only that)")
         ap.add_argument("--no-flows", dest="flows", action="store_false",
                         help="don't, even if the config has \"flows\": true")
+    ap.add_argument("--version", action="version", version="tailmon " + __version__)
     ap.add_argument("-w", "--watch", type=float, metavar="SEC", help="refresh every SEC seconds")
     ap.add_argument("--json", action="store_true", help="print a JSON snapshot and exit")
     ap.add_argument("--log", metavar="FILE", help="append each sample as JSON lines to FILE")
