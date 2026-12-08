@@ -40,7 +40,7 @@ import time
 
 # X.Y: X goes up when a change breaks compatibility (an option, subcommand, config key, output format or the
 # gate protocol changes or goes away), Y for everything else; Y restarts at 0. See "Versioning" in README.md.
-__version__ = "1.0"
+__version__ = "1.1"
 
 CONFIG_PATH = os.path.expanduser("~/.config/tailmon.json")
 DEFAULT_CONFIG = {
@@ -4108,7 +4108,8 @@ def installed_version(node, cfg, is_self=False):
     cmd = ["sh", "-c", VERSION_CMD] if is_self else ssh_base(node, cfg) + [VERSION_CMD]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
-    m = re.match(r"tailmon (\d+\.\d+)\s*$", r.stdout.strip())
+    out = r.stdout.strip().splitlines()  # the last line: login profiles may print their own first
+    m = re.match(r"tailmon (\d+\.\d+)\s*$", out[-1] if out else "")
     if m:
         return m.group(1), ""
     if r.returncode == 255 and not is_self:
