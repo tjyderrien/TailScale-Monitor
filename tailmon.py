@@ -10,6 +10,7 @@ the local machine is probed directly.
     tailmon.py -w 60 --log m.jsonl   keep a history (one JSON object per host per sample)
     tailmon.py --json             machine-readable snapshot
     tailmon.py --hosts web-1,db-1
+    tailmon.py web                live dashboard in the browser at http://localhost:8765/
     tailmon.py mount              sshfs-mount every peer at /media/tailscale/<host> (umount to undo)
     tailmon.py claude|todo|dispatch   run ClaudeExplorer (claude-explorer), which now holds these commands
 """
@@ -1098,6 +1099,331 @@ def watch(cfg, only, a):
             s.stop()
 
 
+# ---------------------------------------------------------------------------------------------
+# Web dashboard: `tailmon web` serves the live view to a browser (stdlib http.server + Server-Sent Events).
+# ---------------------------------------------------------------------------------------------
+WEB_HISTORY = 300  # samples kept per host for the sparklines
+
+
+class Monitor:
+    """The `-w` loop without a terminal: keeps the latest results and a short history for web clients."""
+
+    def __init__(self, cfg, only, interval):
+        self.cfg, self.only, self.interval = cfg, only, interval
+        self.streams, self.logged, self.skipped = {}, {}, []
+        self.history = {}  # host -> [compact points]
+        self.state, self.tick = None, 0
+        self.cond = threading.Condition()
+
+    @staticmethod
+    def point(r):
+        m = r["mem"]
+        return {"t": r["time"], "cpu": round(r["cpu"], 1),
+                "mem": round(100.0 * m["used"] / m["total"], 1) if m["total"] else 0,
+                "gpu": [g["util"] for g in r["gpus"]],
+                "rx": r["net_io"]["rx"], "tx": r["net_io"]["tx"],
+                "rd": r["disk_io"]["read"], "wr": r["disk_io"]["write"]}
+
+    def run(self):
+        self.skipped = rediscover(self.streams, self.logged, self.cfg, self.only, self.interval)
+        next_discover = time.time() + self.cfg["discover_seconds"]
+        deadline = time.time()
+        while True:
+            if time.time() >= next_discover:
+                next_discover = time.time() + self.cfg["discover_seconds"]
+                try:
+                    self.skipped = rediscover(self.streams, self.logged, self.cfg, self.only, self.interval)
+                except (OSError, ValueError, subprocess.CalledProcessError):
+                    pass
+            for s in list(self.streams.values()):
+                s.ensure()
+            results, new = [], {}
+            for name, s in list(self.streams.items()):
+                r = s.result()
+                results.append(r)
+                if s.seq != self.logged.get(name, 0):
+                    self.logged[name] = s.seq
+                    if "cpu" in r:
+                        new[name] = self.point(r)
+            for name in set(self.history) - set(self.streams):
+                del self.history[name]
+            for name, p in new.items():
+                h = self.history.setdefault(name, [])
+                h.append(p)
+                del h[:-WEB_HISTORY]
+            skipped = [{"name": p["name"], "os": p["os"], "online": p["online"]} for p in self.skipped]
+            with self.cond:
+                self.state = {"time": time.time(), "interval": self.interval,
+                              "results": sorted(results, key=lambda r: r["node"]),
+                              "skipped": skipped, "points": new}
+                self.tick += 1
+                self.cond.notify_all()
+            deadline += self.interval
+            time.sleep(max(0.0, deadline - time.time()))
+
+    def stop(self):
+        for s in self.streams.values():
+            s.stop()
+
+
+def web_main(argv):
+    import http.server
+    ap = argparse.ArgumentParser(prog="tailmon web", description="Serve the live dashboard to a web browser")
+    ap.add_argument("-w", "--watch", type=float, default=2.0, metavar="SEC",
+                    help="sample every SEC seconds (default %(default)g)")
+    ap.add_argument("--bind", default="127.0.0.1", metavar="ADDR",
+                    help="address to listen on (default %(default)s; use your Tailscale IP to reach it "
+                         "from other devices: there is no login, anyone who can reach it sees everything)")
+    ap.add_argument("--port", type=int, default=8765, help="TCP port (default %(default)s)")
+    ap.add_argument("--hosts", help="comma-separated Tailscale hostnames to restrict to")
+    a = ap.parse_args(argv)
+    cfg = load_config()
+    only = set(a.hosts.split(",")) if a.hosts else None
+    mon = Monitor(cfg, only, a.watch)
+    threading.Thread(target=mon.run, daemon=True).start()
+    page = WEB_PAGE.encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, body, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/":
+                return self.send(page, "text/html; charset=utf-8")
+            if path == "/api/snapshot":
+                with mon.cond:
+                    return self.send(json.dumps(mon.state).encode(), "application/json")
+            if path != "/api/stream":
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                with mon.cond:
+                    hist = {k: list(v) for k, v in mon.history.items()}
+                self.wfile.write(b"event: history\ndata: " + json.dumps(hist).encode() + b"\n\n")
+                seen = -1
+                while True:
+                    with mon.cond:
+                        mon.cond.wait_for(lambda: mon.tick != seen, timeout=15)
+                        state, tick = mon.state, mon.tick
+                    if tick == seen:
+                        self.wfile.write(b": keepalive\n\n")
+                    else:
+                        seen = tick
+                        self.wfile.write(b"data: " + json.dumps(state).encode() + b"\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+    srv = http.server.ThreadingHTTPServer((a.bind, a.port), Handler)
+    srv.daemon_threads = True
+    host = "[%s]" % a.bind if ":" in a.bind else a.bind
+    print("tailmon web: http://%s:%d/  (Ctrl-C to stop)" % ("localhost" if a.bind in ("127.0.0.1", "::1") else host,
+                                                            a.port), flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        mon.stop()
+
+
+WEB_PAGE = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tailmon</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#262d36;--txt:#e6edf3;--dim:#8b949e;--ok:#3fb950;--warn:#d29922;
+--bad:#f85149;--acc:#58a6ff;--acc2:#bc8cff;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#fff;--line:#d8dee4;--txt:#1f2328;--dim:#59636e;
+--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--acc:#0969da;--acc2:#8250df}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:14px;padding:12px 24px;
+background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin:0;letter-spacing:.5px;font-weight:650}
+header h1 span{color:var(--acc)}
+.live{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:13px;margin-left:auto}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.dot.on{background:var(--ok);box-shadow:0 0 0 0 var(--ok);animation:pulse 2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 60%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
+main{padding:20px 24px 40px;max-width:1700px;margin:0 auto}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.tile .k{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.tile .v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:2px}
+.tile .s{color:var(--dim);font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.card.err{opacity:.75;border-color:color-mix(in srgb,var(--bad) 50%,var(--line))}
+.head{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
+.head b{font-size:16px}
+.head .meta{color:var(--dim);font-size:12px;margin-left:auto;font-variant-numeric:tabular-nums}
+.badge{font-size:11px;padding:1px 7px;border-radius:20px;border:1px solid var(--line);color:var(--dim)}
+.row{display:grid;grid-template-columns:44px 1fr 62px 120px;align-items:center;gap:10px;margin:5px 0}
+.row .l{color:var(--dim);font-size:12px;font-weight:600}
+.row .p{text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:13px}
+.row .x{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;border-radius:4px;transition:width .6s ease}
+.spark{display:block;width:100%;height:34px;margin:2px 0 6px}
+.io{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
+.io .k{color:var(--dim);font-size:12px;display:flex;gap:10px;font-variant-numeric:tabular-nums}
+.io .k em{font-style:normal}
+details{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
+summary{cursor:pointer;color:var(--dim);font-size:12px;user-select:none}
+summary b{color:var(--txt);font-weight:500}
+.fs{display:grid;grid-template-columns:1fr 90px 120px;gap:8px;align-items:center;font-size:12px;margin:4px 0}
+.fs .m{font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fs .x{color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
+.users{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{font-size:12px;padding:2px 8px;border-radius:20px;background:var(--line)}
+.chip.other{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
+td,th{padding:3px 6px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500}
+.mono{font-family:var(--mono)}
+.foot{color:var(--dim);font-size:12px;margin-top:18px}
+.msg{color:var(--bad);font-family:var(--mono);font-size:12px}
+.legend{display:flex;gap:12px;font-size:11px;color:var(--dim)}
+.legend i{display:inline-block;width:9px;height:3px;border-radius:2px;margin-right:4px;vertical-align:middle}
+</style></head><body>
+<header><h1>tail<span>mon</span></h1><span class="badge" id="count">…</span>
+<div class="live"><span class="dot" id="dot"></span><span id="clock">connecting…</span></div></header>
+<main><div class="tiles" id="tiles"></div><div class="grid" id="grid"></div><div class="foot" id="foot"></div></main>
+<script>
+const H = {}, MAX = 300, opened = new Set();
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const col = p => p == null ? "var(--dim)" : p >= 90 ? "var(--bad)" : p >= 70 ? "var(--warn)" : "var(--ok)";
+function hb(n, rate) {
+  const u = ["B","K","M","G","T","P"]; let i = 0;
+  while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 || n >= 100 ? n.toFixed(0) : n.toFixed(1)) + u[i] + (rate ? "/s" : "");
+}
+const pct = (a, b) => b ? 100 * a / b : 0;
+const bar = p => `<div class="bar"><i style="width:${Math.min(100, Math.max(0, p ?? 0)).toFixed(1)}%;background:${col(p)}"></i></div>`;
+function spark(series, colors, max) {
+  const W = 400, Hh = 34, n = MAX;
+  const top = max ?? Math.max(1, ...series.flatMap(s => s));
+  let out = `<svg class="spark" viewBox="0 0 ${W} ${Hh}" preserveAspectRatio="none">`;
+  series.forEach((s, k) => {
+    if (s.length < 2) return;
+    const x0 = W - (s.length - 1) * W / (n - 1);
+    const pts = s.map((v, i) => `${(x0 + i * W / (n - 1)).toFixed(1)},${(Hh - 2 - (v ?? 0) / top * (Hh - 4)).toFixed(1)}`);
+    if (k === 0) out += `<polygon points="${x0.toFixed(1)},${Hh} ${pts.join(" ")} ${W},${Hh}" fill="${colors[k]}" opacity=".12"/>`;
+    out += `<polyline points="${pts.join(" ")}" fill="none" stroke="${colors[k]}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`;
+  });
+  return out + "</svg>";
+}
+const hist = (name, key) => (H[name] || []).map(p => p[key]);
+function det(id, summary, body) {
+  return `<details data-id="${esc(id)}"${opened.has(id) ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
+}
+function fsRow(f) {
+  const p = pct(f.used, f.total);
+  const ip = f.inodes_total ? pct(f.inodes_used, f.inodes_total) : null;
+  return `<div class="fs"><span class="m" title="${esc(f.mount)}">${esc(f.mount)}</span>${bar(p)}
+    <span class="x">${hb(f.free)} free / ${hb(f.total)}${ip != null && ip >= 70 ? ` · <span style="color:${col(ip)}">inodes ${ip.toFixed(0)}%</span>` : ""}</span></div>`;
+}
+const slurmSeen = {};
+function slurmBlock(r) {
+  const sl = r.slurm; if (!sl) return "";
+  const key = sl.nodes.map(n => n.name).sort().join(",") || "jobs:" + sl.jobs.map(j => j.id).join(",");
+  if (slurmSeen[key] && slurmSeen[key] !== r.node) return `<details><summary>SLURM · same cluster as <b>${esc(slurmSeen[key])}</b></summary></details>`;
+  slurmSeen[key] = r.node;
+  const run = sl.jobs.filter(j => j.state === "RUNNING").length, pend = sl.jobs.filter(j => j.state === "PENDING").length;
+  let body = sl.nodes.map(n => {
+    const p = pct(n.cpu_alloc, n.cpu_total), bad = /down|drain|fail/.test(n.state);
+    return `<div class="fs"><span class="m">${esc(n.name)} <span style="color:${bad ? "var(--bad)" : "var(--dim)"}">${esc(n.state)}</span></span>${bar(p)}
+      <span class="x">${n.cpu_alloc}/${n.cpu_total} cpus</span></div>`;
+  }).join("");
+  if (sl.jobs.length) body += `<table><tr><th>job</th><th>user</th><th>state</th><th>time</th><th>cpu</th><th>where</th><th>name</th></tr>` +
+    sl.jobs.slice(0, 40).map(j => `<tr><td class="mono">${esc(j.id)}</td><td${j.user !== r.user ? ' style="color:var(--warn)"' : ""}>${esc(j.user)}</td>
+      <td>${esc(j.state)}</td><td class="mono">${esc(j.time)}</td><td>${esc(j.cpus)}</td>
+      <td>${esc(j.state === "RUNNING" ? j.nodelist : "(" + j.reason + ")")}</td><td>${esc(j.name)}</td></tr>`).join("") + "</table>";
+  return det(r.node + ":slurm", `SLURM · <b>${sl.nodes.length}</b> nodes · <b>${run}</b> running · <b>${pend}</b> pending`, body);
+}
+function card(r) {
+  if (r.pending) return `<div class="card"><div class="head"><b>${esc(r.node)}</b><span class="meta">${esc(r.pending)}</span></div></div>`;
+  if (r.error) return `<div class="card err"><div class="head"><b>${esc(r.node)}</b><span class="badge" style="color:var(--bad)">unreachable</span></div><div class="msg">${esc(r.error)}</div></div>`;
+  const m = r.mem, mp = pct(m.used, m.total), name = r.node;
+  const acc = css("--acc"), acc2 = css("--acc2");
+  let h = `<div class="card"><div class="head"><b>${esc(name)}</b><span class="badge">${r.ncpu} cores</span>
+    <span class="meta">load ${r.load.map(x => x.toFixed(2)).join(" ")}</span></div>`;
+  h += `<div class="row"><span class="l">CPU</span>${bar(r.cpu)}<span class="p" style="color:${col(r.cpu)}">${r.cpu.toFixed(1)}%</span><span class="x"></span></div>`;
+  h += spark([hist(name, "cpu")], [css("--ok")], 100);
+  h += `<div class="row"><span class="l">RAM</span>${bar(mp)}<span class="p" style="color:${col(mp)}">${mp.toFixed(1)}%</span>
+    <span class="x">${hb(m.used)} / ${hb(m.total)}${m.swap_total ? ` · swap ${hb(m.swap_used)}` : ""}</span></div>`;
+  for (const g of r.gpus) {
+    const gm = pct(g.mem_used, g.mem_total);
+    h += `<div class="row"><span class="l">GPU${g.index}</span>${bar(g.util)}<span class="p" style="color:${col(g.util)}">${g.util == null ? "n/a" : g.util.toFixed(0) + "%"}</span>
+      <span class="x" title="${esc(g.name)}">${hb(g.mem_used)} / ${hb(g.mem_total)}${g.temp != null ? ` · ${g.temp}°C` : ""}</span></div>`;
+  }
+  if (r.gpus.length) h += spark(r.gpus.map(g => (H[name] || []).map(p => p.gpu[g.index] ?? p.gpu[0])), [acc2, acc, css("--warn"), css("--ok")], 100);
+  h += `<div class="io"><div><div class="k">NET <em>↓ ${hb(r.net_io.rx, 1)}</em><em>↑ ${hb(r.net_io.tx, 1)}</em></div>${spark([hist(name, "rx"), hist(name, "tx")], [acc, acc2])}</div>
+    <div><div class="k">DISK <em>r ${hb(r.disk_io.read, 1)}</em><em>w ${hb(r.disk_io.write, 1)}</em></div>${spark([hist(name, "rd"), hist(name, "wr")], [acc, acc2])}</div></div>`;
+  const used = r.fs.reduce((a, f) => a + f.used, 0), tot = r.fs.reduce((a, f) => a + f.total, 0), fp = pct(used, tot);
+  h += det(name + ":fs", `Storage · <b style="color:${col(fp)}">${fp.toFixed(0)}%</b> · ${hb(tot - used)} free of ${hb(tot)} · ${r.fs.length} filesystem${r.fs.length > 1 ? "s" : ""}`,
+    r.fs.map(fsRow).join(""));
+  const by = {};
+  for (const s of r.sessions || []) (by[s.user] = by[s.user] || []).push(s);
+  const users = Object.keys(by).sort((a, b) => (a === r.user) - (b === r.user) || a.localeCompare(b));
+  if (users.length) h += `<div class="users">` + users.map(u => u === r.user
+    ? `<span class="chip">${esc(u)} (you)${by[u].length > 1 ? " ×" + by[u].length : ""}</span>`
+    : `<span class="chip other" title="${esc(by[u].map(s => [s.tty, s.from, "since " + s.since].filter(Boolean).join(" ")).join("\n"))}">${esc(u)}</span>`).join("") + `</div>`;
+  h += slurmBlock(r);
+  return h + "</div>";
+}
+function tiles(st) {
+  const ok = st.results.filter(r => r.cpu != null);
+  const cores = ok.reduce((a, r) => a + r.ncpu, 0);
+  const busy = ok.reduce((a, r) => a + r.cpu * r.ncpu / 100, 0);
+  const mu = ok.reduce((a, r) => a + r.mem.used, 0), mt = ok.reduce((a, r) => a + r.mem.total, 0);
+  const gpus = ok.flatMap(r => r.gpus), gu = gpus.filter(g => g.util != null);
+  const fu = ok.reduce((a, r) => a + r.fs.reduce((b, f) => b + f.used, 0), 0), ft = ok.reduce((a, r) => a + r.fs.reduce((b, f) => b + f.total, 0), 0);
+  const rx = ok.reduce((a, r) => a + r.net_io.rx, 0), tx = ok.reduce((a, r) => a + r.net_io.tx, 0);
+  const t = (k, v, s, p) => `<div class="tile"><div class="k">${k}</div><div class="v"${p != null ? ` style="color:${col(p)}"` : ""}>${v}</div><div class="s">${s}</div></div>`;
+  const down = st.results.length - ok.length;
+  return t("Hosts", `${ok.length}<span style="color:var(--dim);font-size:15px"> / ${st.results.length}</span>`, down ? `<span style="color:var(--bad)">${down} unreachable</span>` : "all reachable")
+    + t("CPU", pct(busy, cores).toFixed(0) + "%", `${busy.toFixed(1)} of ${cores} cores busy`, pct(busy, cores))
+    + t("Memory", pct(mu, mt).toFixed(0) + "%", `${hb(mu)} / ${hb(mt)}`, pct(mu, mt))
+    + (gpus.length ? t("GPU", gu.length ? (gu.reduce((a, g) => a + g.util, 0) / gu.length).toFixed(0) + "%" : "n/a",
+        `${gpus.length} GPU${gpus.length > 1 ? "s" : ""} · ${hb(gpus.reduce((a, g) => a + g.mem_used, 0))} used`, gu.length ? gu.reduce((a, g) => a + g.util, 0) / gu.length : null) : "")
+    + t("Storage", pct(fu, ft).toFixed(0) + "%", `${hb(ft - fu)} free of ${hb(ft)}`, pct(fu, ft))
+    + t("Network", `↓ ${hb(rx, 1)}`, `↑ ${hb(tx, 1)}`);
+}
+function draw(st) {
+  for (const [k, p] of Object.entries(st.points)) { (H[k] = H[k] || []).push(p); if (H[k].length > MAX) H[k].splice(0, H[k].length - MAX); }
+  document.querySelectorAll("details[data-id]").forEach(d => d.open ? opened.add(d.dataset.id) : opened.delete(d.dataset.id));
+  for (const k in slurmSeen) delete slurmSeen[k];
+  $("tiles").innerHTML = tiles(st);
+  $("grid").innerHTML = st.results.map(card).join("");
+  $("count").textContent = st.results.length + " hosts";
+  $("clock").textContent = new Date(st.time * 1000).toLocaleTimeString() + " · every " + st.interval + "s";
+  $("foot").innerHTML = st.skipped.length ? "Not probed: " + st.skipped.map(p => `${esc(p.name)} <span>(${esc(p.online ? p.os : "offline")})</span>`).join(", ") : "";
+}
+function connect() {
+  const es = new EventSource("api/stream");
+  es.addEventListener("history", e => { Object.assign(H, JSON.parse(e.data)); });
+  es.onmessage = e => { $("dot").className = "dot on"; const st = JSON.parse(e.data); if (st) draw(st); };
+  es.onerror = () => { $("dot").className = "dot"; $("clock").textContent = "disconnected — retrying…"; };
+}
+connect();
+</script></body></html>
+'''
+
+
 def file_main(argv):
     ap = argparse.ArgumentParser(prog="tailmon", description="Search or grep files across the Tailscale network")
     sub = ap.add_subparsers(dest="operation")
@@ -1166,6 +1492,8 @@ def claude_explorer(argv):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("search", "grep"):
         return file_main(sys.argv[1:])
+    if len(sys.argv) > 1 and sys.argv[1] == "web":
+        return web_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] in ("mount", "umount"):
         return mount_main(sys.argv[1:])
     if len(sys.argv) > 1 and sys.argv[1] in ("claude", "todo", "dispatch"):

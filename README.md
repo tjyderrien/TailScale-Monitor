@@ -84,6 +84,19 @@ tailmon -w 60 --log m.jsonl --quiet  # same, without drawing (for cron / systemd
 
 Colors are green / yellow / red at < 70 % / ≥ 70 % / ≥ 90 %. Set `NO_COLOR=1` to disable them.
 
+### Web dashboard
+
+```sh
+tailmon web                          # dashboard at http://localhost:8765/, sampled every 2 s
+tailmon web -w 1 --port 9000         # every second, another port
+tailmon web --bind 100.x.y.z         # listen on this machine's Tailscale IP, to open it from a phone
+```
+
+The same data as `-w`, in the browser: one card per host with CPU / RAM / GPU bars, sparklines of the
+last 300 samples (CPU, GPU, network, disk IO), storage, logged-in users and the SLURM queue, plus
+tailnet-wide totals at the top. It follows the system's light or dark theme. There is no login: by
+default it listens on localhost only, and anything that can reach `--bind` sees every host.
+
 ### Files across the tailnet
 
 ```sh
