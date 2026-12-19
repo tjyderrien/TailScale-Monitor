@@ -71,11 +71,11 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .SH DESCRIPTION
 .B tailmon
 shows CPU, memory, GPU, disk and network throughput, filesystem usage, logged\-in users
-and SLURM state for every online Linux machine on your Tailscale network.
+and SLURM state for every online Linux or macOS machine on your Tailscale network.
 .PP
 Hosts are discovered with
 .BR "tailscale status \-\-json" .
-Each online Linux peer is probed over
+Each online Linux or macOS peer is probed over
 .BR ssh (1)
 by piping a small, standard\-library\-only Python script to
 .B "python3 \-"

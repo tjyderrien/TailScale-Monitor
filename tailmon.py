@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """tailmon — agentless CPU / GPU / RAM / IO / disk monitor for the machines on your tailnet.
 
-Hosts are discovered with `tailscale status --json`. Each Linux peer is probed over SSH by
+Hosts are discovered with `tailscale status --json`. Each Linux or macOS peer is probed over SSH by
 piping a small stdlib-only Python script to `python3 -` (nothing is installed remotely);
 the local machine is probed directly.
 
-    tailmon.py                    one snapshot of every online Linux node
+    tailmon.py                    one snapshot of every online Linux/macOS node
     tailmon.py -w 1               live view, refreshed every second (one persistent SSH stream per host)
     tailmon.py -w 60 --log m.jsonl   keep a history (one JSON object per host per sample)
     tailmon.py --json             machine-readable snapshot
@@ -41,21 +41,89 @@ DEFAULT_CONFIG = {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Probe: runs on the target machine. Python >= 3.6, standard library only, reads /proc.
+# Probe: runs on the target machine. Python >= 3.6, standard library only. Reads /proc on Linux;
+# on macOS uses Mach host_statistics (ctypes), ioreg, netstat, vm_stat, sysctl and mount.
 # ---------------------------------------------------------------------------------------------
 PROBE = r'''
 import json, os, pwd, socket, subprocess, sys, time
 SAMPLE = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 COUNT = int(sys.argv[2]) if len(sys.argv) > 2 else 1  # 0 = stream forever, one JSON line per SAMPLE seconds
-LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "vfat", "exfat", "ntfs", "fuseblk"}
+MAC = sys.platform == "darwin"
+LOCAL_FS = {"apfs", "hfs", "msdos", "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "vfat", "exfat", "ntfs", "fuseblk"}
+
+def mac_cpu_times():
+    import ctypes, ctypes.util
+    lib = ctypes.CDLL(ctypes.util.find_library("System"))
+    lib.mach_host_self.restype = ctypes.c_uint32
+    info, cnt = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)  # HOST_CPU_LOAD_INFO: user, system, idle, nice ticks
+    if lib.host_statistics(lib.mach_host_self(), 3, info, ctypes.byref(cnt)) != 0:
+        return 1, 0
+    return sum(info), info[2]
+
+def mac_disks_io():
+    import re
+    out = run(["ioreg", "-c", "IOBlockStorageDriver", "-r", "-w", "0", "-k", "Statistics"]) or ""
+    r = sum(int(x) for x in re.findall(r'"Bytes \(Read\)"=(\d+)', out))
+    w = sum(int(x) for x in re.findall(r'"Bytes \(Write\)"=(\d+)', out))
+    return r, w
+
+def mac_net_io():
+    rx = tx = 0
+    for line in (run(["netstat", "-ibn"]) or "").splitlines()[1:]:
+        p = line.split()
+        # one <Link#n> row per interface carries its byte counters
+        if len(p) < 10 or not p[2].startswith("<Link#") or p[0].startswith(("lo", "utun", "bridge", "gif", "stf", "awdl", "llw", "anpi", "ap")):
+            continue
+        rx += int(p[-5]); tx += int(p[-2])
+    return rx, tx
+
+def mac_meminfo():
+    import re
+    vm = {}
+    for line in (run(["vm_stat"]) or "").splitlines()[1:]:
+        k, _, v = line.partition(":")
+        if v.strip().rstrip(".").isdigit():
+            vm[k.strip()] = int(v.strip().rstrip("."))
+    sc = (run(["sysctl", "-n", "hw.memsize", "hw.pagesize", "vm.page_pageable_internal_count", "vm.swapusage"]) or "").splitlines()
+    total, page, internal = int(sc[0]), int(sc[1]), int(sc[2])
+    # "Memory Used" as Activity Monitor shows it: app memory + wired + compressed
+    used = (internal - vm.get("Pages purgeable", 0) + vm.get("Pages wired down", 0)
+            + vm.get("Pages occupied by compressor", 0)) * page
+    sw = dict((k, float(v) * 2**20) for k, v in re.findall(r"(\w+) = ([\d.]+)M", sc[3] if len(sc) > 3 else ""))
+    return {"total": total, "used": min(used, total), "swap_total": sw.get("total", 0), "swap_used": sw.get("used", 0)}
+
+def mac_filesystems():
+    out = []
+    for line in (run(["mount"]) or "").splitlines():
+        dev, _, rest = line.partition(" on ")
+        mnt, _, opts = rest.rpartition(" (")
+        fstype = opts.split(",")[0]
+        # the data volume holds what users fill; / is the sealed system snapshot of the same APFS container
+        if fstype not in LOCAL_FS or not (mnt == "/System/Volumes/Data" or mnt.startswith("/Volumes/")):
+            continue
+        try:
+            s = os.statvfs(mnt)
+        except OSError:
+            continue
+        total = s.f_blocks * s.f_frsize
+        if total < 1 << 30:
+            continue
+        out.append({"mount": mnt, "total": total, "used": total - s.f_bfree * s.f_frsize,
+                    "free": s.f_bavail * s.f_frsize,
+                    "inodes_total": s.f_files, "inodes_used": s.f_files - s.f_ffree})
+    return out
 
 def cpu_times():
+    if MAC:
+        return mac_cpu_times()
     with open("/proc/stat") as f:
         v = [int(x) for x in f.readline().split()[1:]]
     idle = v[3] + (v[4] if len(v) > 4 else 0)
     return sum(v[:8]), idle
 
 def disks_io():
+    if MAC:
+        return mac_disks_io()
     phys = {d for d in os.listdir("/sys/block") if os.path.exists("/sys/block/%s/device" % d)}
     r = w = 0
     with open("/proc/diskstats") as f:
@@ -66,6 +134,8 @@ def disks_io():
     return r * 512, w * 512
 
 def net_io():
+    if MAC:
+        return mac_net_io()
     rx = tx = 0
     with open("/proc/net/dev") as f:
         for line in f.readlines()[2:]:
@@ -78,6 +148,8 @@ def net_io():
     return rx, tx
 
 def meminfo():
+    if MAC:
+        return mac_meminfo()
     m = {}
     with open("/proc/meminfo") as f:
         for line in f:
@@ -88,6 +160,8 @@ def meminfo():
             "swap_total": m.get("SwapTotal", 0), "swap_used": m.get("SwapTotal", 0) - m.get("SwapFree", 0)}
 
 def filesystems():
+    if MAC:
+        return mac_filesystems()
     out, seen = [], set()
     with open("/proc/mounts") as f:
         for line in f:
@@ -138,6 +212,8 @@ def sessions():
         if len(p) < 2:
             continue
         frm = p[-1][1:-1] if p[-1].startswith("(") and p[-1].endswith(")") else ""
+        if MAC and not frm and p[1] != "console":
+            continue  # every local Terminal tab is a utmp entry on macOS
         since = " ".join(p[2:-1] if frm else p[2:])
         out.append({"user": p[0], "tty": p[1], "from": frm, "since": since})
     return out
@@ -420,7 +496,7 @@ def targets_for(cfg, only=None, exclude=()):
             continue
         if p["name"] in cfg["exclude"] or p["name"] in exclude:
             continue
-        if p["os"] != "linux" or not p["online"]:
+        if p["os"] not in ("linux", "macOS") or not p["online"]:
             skipped.append(p)
             continue
         targets.append((p, False))
@@ -857,7 +933,7 @@ def render_total(results, skipped):
     """Storage summed over every host; drawn only when at most one Linux host is missing (offline / unreachable)."""
     ok = [r for r in results if "fs" in r]
     missing = sorted([r["node"] for r in results if "fs" not in r] +
-                     [p["name"] for p in skipped if p["os"] == "linux" and not p["online"]])
+                     [p["name"] for p in skipped if p["os"] in ("linux", "macOS") and not p["online"]])
     if len(ok) < 2 or len(missing) > 1:
         return []
     note = c("incomplete: %s missing" % missing[0], 75) if missing else "complete"
