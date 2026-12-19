@@ -1,4 +1,4 @@
-.TH TAILMON 1 "October 2026" "tailmon" "User Commands"
+.TH TAILMON 1 "December 2026" "tailmon 1.1" "User Commands"
 .SH NAME
 tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Tailscale tailnet
 .SH SYNOPSIS
@@ -9,13 +9,32 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .RB [ \-\-log
 .IR FILE ]
 .RB [ \-\-quiet ]
+.RB [ \-\-flows | \-\-no\-flows ]
+.RB [ \-\-hosts
+.IR LIST ]
+.br
+.B tailmon htop
+.RB [ \-w
+.IR SEC ]
+.RB [ \-\-hosts
+.IR LIST ]
+.RB [ \-\-bind
+.IR ADDR ]
+.RB [ \-\-token
+.IR TOKEN ]
+.br
+.B tailmon flows
+.RB [ \-w
+.IR SEC ]
+.RB [ \-\-json ]
 .RB [ \-\-hosts
 .IR LIST ]
 .br
 .B tailmon search
-.RI [ PATH ]
+.RI [ PATH " | " NAME ]
 .RB [ \-\-name
 .IR GLOB ]
+.RB [ \-i ]
 .RB [ \-\-hosts
 .IR LIST ]
 .RB [ \-\-exclude
@@ -27,6 +46,11 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .RB [ \-\-boom ]
 .RB [ \-\-timeout
 .IR SEC ]
+.RB [ \-\-live
+.RB [ \-\-top
+.IR N ]]
+.RB [ \-\-log
+.IR FILE ]
 .RB [ \-v | \-vv ]
 .RB [ \-\-json ]
 .br
@@ -46,6 +70,11 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .RB [ \-\-boom ]
 .RB [ \-\-timeout
 .IR SEC ]
+.RB [ \-\-live
+.RB [ \-\-top
+.IR N ]]
+.RB [ \-\-log
+.IR FILE ]
 .RB [ \-v | \-vv ]
 .RB [ \-\-json ]
 .br
@@ -65,22 +94,55 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .IR LIST ]
 .RB [ \-\-json ]
 .br
-.B tailmon claude
-.RI | todo | dispatch
-.RI [ ARGS ...]
+.B tailmon gate
+.BR install | approve | status | remove | hashes
+.RB [ \-\-hosts
+.IR LIST ]
+.br
+.B tailmon sharpness
+.RB [ \-\-hosts
+.IR H1,H2 ]
+.RB [ \-\-exclude
+.IR H3 ]
+.RB [ \-\-servers
+.IR S1,S2 ]
+.RB [ \-\-offline ]
+.RB [ \-n
+.IR N ]
+.RB [ \-\-json ]
+.br
+.B tailmon version
+.RB [ \-\-hosts
+.IR LIST ]
+.RB [ \-\-json ]
+.br
+.B tailmon \-\-version
+.br
+.B tailmon completion
+.BR zsh | bash
+.br
+.B tailmon lyx
+.IR FILE.lyx ...
+.RB [ \-\-dpi
+.IR N ]
+.RB [ \-\-force ]
+.RB [ \-\-back ]
+.RB [ \-n ]
+.RB [ \-q ]
+.RB [ \-\-json ]
 .SH DESCRIPTION
 .B tailmon
 shows CPU, memory, GPU, disk and network throughput, filesystem usage, logged\-in users
-and SLURM state for every online Linux or macOS machine on your Tailscale network.
+and SLURM state for every online Linux machine on your Tailscale network.
 .PP
 Hosts are discovered with
 .BR "tailscale status \-\-json" .
-Each online Linux or macOS peer is probed over
+Each online Linux peer is probed over
 .BR ssh (1)
 by piping a small, standard\-library\-only Python script to
 .B "python3 \-"
 on the remote side. Nothing is installed, copied or left behind on the monitored hosts.
-The local machine is probed directly, without SSH.
+The local machine is probed directly, without SSH; it may also be a Mac.
 .PP
 Non\-Linux and offline peers are listed as \(lqnot probed\(rq.
 .PP
@@ -89,12 +151,19 @@ The
 and
 .B grep
 subcommands use the same mechanism to find files by name, or lines by content,
-on all online Linux peers at once.
+on all online Linux and macOS peers at once.
 The
 .B mount
 subcommand mounts every peer's filesystem under one local directory with
 .BR sshfs (1).
 .SH OPTIONS
+.TP
+.B \-\-version
+Print tailmon's version
+.RI ( X.Y ,
+see
+.BR VERSIONING )
+and exit.
 .TP
 .BR \-w ", " \-\-watch " " \fISEC\fR
 Live view, refreshed every
@@ -120,32 +189,103 @@ to keep a history.
 .B \-\-quiet
 Do not draw the table. Meant for use with
 .B \-\-log
+or
+.B \-\-alert
 from
 .BR cron (8)
 or
 .BR systemd (1).
 .TP
+.BI \-\-alert " CMD"
+Run the shell command
+.I CMD
+each time a temperature sensor reaches its limit (once, until it cools down and heats up again).
+Its environment holds
+.BR TAILMON_HOST ,
+.BR TAILMON_SENSOR ,
+.BR TAILMON_CHIP ,
+.B TAILMON_KIND
+(cpu, gpu, disk, other),
+.BR TAILMON_TEMP ,
+.B TAILMON_LIMIT
+and
+.BR TAILMON_LEVEL .
+In snapshot mode it runs for every hot sensor. See
+.BR TEMP " under " OUTPUT .
+.TP
 .BI \-\-hosts " LIST"
 Only probe these comma\-separated Tailscale hostnames.
+.TP
+.B \-\-flows
+Also show the traffic between hosts (see
+.B FLOWS
+under
+.BR OUTPUT ).
+Off by default, since every probe then also reads tailscaled's status and runs
+.BR ss (8)
+at each sample.
+.B \-\-no\-flows
+turns it off when the
+.B flows
+setting turns it on.
 .TP
 .BR \-h ", " \-\-help
 Show a short help message and exit.
 .SH SUBCOMMANDS
-.SS "search [PATH]"
-Find regular files whose name matches a glob under
+.SS "flows"
+Only the
+.B FLOWS
+section: the traffic between the hosts, as a snapshot or, with
+.BI \-w " SEC" ,
+live. Takes the monitor\(aqs
+.BR \-w ", " \-\-hosts ", " \-\-log ", " \-\-quiet " and " \-\-json ;
+with
+.B \-\-json
+it prints the merged links
+.RB ( from ", " to ", " rate ", " tailscale ", " tcp )
+instead of the per\-host results.
+.SS "search [PATH | NAME]"
+Find regular files and directories whose name matches a glob under
 .I PATH
 (default: the remote user's home directory, i.e.\&
 .BR . ).
+Without
+.BR \-\-name ,
+a bare word (no
+.BR / ,
+not starting with
+.B .
+or
+.BR ~ )
+is taken as the name to find, so
+.B tailmon search Marques
+is
+.BR "tailmon search . \-\-name Marques" .
 Symbolic links to directories are not followed. Output is one
 .IB host ": " path
-line per match.
+line per match; directories end with
+.BR / .
 .TP
 .BI \-\-name " GLOB"
 Shell\-style filename pattern, e.g.\&
 .BR \(aq*.log\(aq .
-Default:
-.BR * .
+Text without
+.BR * ,
+.B ?
+or
+.B [
+matches anywhere in the name:
+.B Marques
+is
+.BR \(aq*Marques*\(aq .
+Default: everything.
 Quote it so your local shell does not expand it.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Match the name case\-insensitively, so
+.B \(aq*.pdf\(aq
+also finds
+.IR REPORT.PDF .
 .SS "grep PATTERN [PATH]"
 Search the contents of text files under
 .I PATH
@@ -228,6 +368,43 @@ seconds; what it found until then is kept, and the error names the path it was r
 .B 0
 means no limit. Default: 300.
 .TP
+.B \-\-live
+Show results while searching, without waiting for the slowest host: one progress line per host
+(as with
+.BR \-vv )
+and, below it, the number of results so far and the first
+.B \-\-top
+of them, redrawn in place on standard error. Every result is also appended to the log
+.RB ( \-\-log )
+the moment it is found. Press Ctrl\-C to stop all hosts: what was found so far is printed as usual
+and the unfinished hosts are reported as
+.BR "interrupted in " \fIpath\fR.
+.TP
+.BI \-\-top " N"
+With
+.BR \-\-live ,
+how many results to keep on screen (default 5; 0 shows only the count).
+.TP
+.BI \-\-log " FILE"
+Append every result to
+.I FILE
+as soon as it is found, in the same format as the output, between a
+.B #
+header line (the command and start time) and a
+.B #
+footer line
+.RB ( done " or " interrupted ,
+with the count). Follow it from another terminal with
+.BR "tail \-f" .
+With
+.B \-\-live
+and no
+.BR \-\-log ,
+the log is
+.IR ~/.cache/tailmon/ { search | grep } \- YYYYmmdd \- HHMMSS .log .
+It holds every result found, even past
+.BR \-\-max\-results .
+.TP
 .BR \-v ", " \-\-verbose
 Once: after the search, print one line per host on standard error with the number of matches,
 the time taken, the walk rate (directories plus files read per second, e.g.
@@ -252,13 +429,100 @@ network traffic. The display is only drawn when standard error is a terminal; th
 before the results are printed.
 .PP
 Per\-host errors and the list of hosts that were not searched are written to standard error.
+.SS "volume [LEVEL]"
+Show the sound volume of every host, or change it:
+.I LEVEL
+is a percentage
+.RB ( 40 ),
+a step
+.RB ( +5 ", " \-5 ),
+.BR mute ", " unmute " or " toggle .
+The default output is driven with
+.BR wpctl ", " pactl ", " amixer
+or, on macOS,
+.BR osascript ,
+whichever works, so the user's sound server must be running.
+Windows hosts (with the OpenSSH server) are driven through PowerShell and the Core Audio API;
+Android hosts need Termux with sshd, python and Termux:API, and get their media volume set.
+Takes
+.BR \-\-hosts ", " \-\-exclude " and " \-\-json .
+.SS "htop"
+Serve a web page with an htop of every online Linux and macOS host, side by side, and open it in a
+browser: per\-core CPU, memory, swap, load, uptime and the busiest processes (PID, USER, PRI, NI, VIRT,
+RES, S, CPU%, MEM%, TIME+, Command), sortable and filterable. Each host streams its process list over one
+SSH session, only while the page is open: after 20 seconds with no request, the streams stop.
+Linux hosts are read from
+.IR /proc ;
+macOS hosts with
+.BR ps (1),
+.B vm_stat
+and
+.BR sysctl .
+.TP
+.BI \-\-bind " ADDR"
+Listen only on this address. By default the page listens on 127.0.0.1 and on this PC\(aqs Tailscale
+address, so every tailnet machine can open
+.BI http:// this\-pc :8766/
+and the LAN cannot. Process lists show every command line.
+.TP
+.BI \-\-port " PORT"
+Default 8766.
+.TP
+.BI \-\-token " TOKEN"
+Require
+.BI ?token= TOKEN
+or an
+.B X\-Token
+header on every request.
+.TP
+.BI \-\-hosts " LIST" "\fR, \fP\-\-exclude" " LIST"
+Hosts to show, or to leave out.
+.TP
+.BR \-w ", " \-\-interval " \fISEC\fR"
+Refresh every
+.I SEC
+seconds (default 2).
+.TP
+.BR \-n ", " \-\-processes " \fIN\fR"
+Processes each host sends: its N busiest by CPU and its N biggest in memory (default 40).
+.TP
+.B \-\-no\-browser
+Only print the address.
+.SS "serve"
+Serve a web page with a volume slider and mute button per host, and a JSON API
+.RB ( "GET /api/volume" ,
+.B POST /api/volume/HOST
+with
+.BR "{\(dqaction\(dq: \(dqset\(dq, \(dqvalue\(dq: 40}" ).
+.TP
+.BI \-\-bind " ADDR"
+Address to listen on. Default:
+.BR 0.0.0.0 ,
+every interface, with no password; give this PC's Tailscale IP to limit it to the tailnet.
+.TP
+.BI \-\-port " PORT"
+Default: 8765.
+.TP
+.BI \-\-token " TOKEN"
+Require
+.BI ?token= TOKEN
+in the URL (or an
+.B X\-Token
+header).
+.TP
+.BR \-\-hosts ", " \-\-exclude
+Hosts to offer, as for
+.BR volume .
 .SS "mount"
-Mount each online Linux peer with
+Mount each online Linux and macOS peer with
 .BR sshfs (1)
 at
 .IB ROOT / host
 (default root:
-.IR /media/tailscale ),
+.IR /media/tailscale ,
+or
+.I ~/tailscale
+on macOS, whose system disk is read\-only),
 so local programs can work on files from all machines at once.
 The local machine gets a symbolic link instead of a mount.
 Hosts that are already mounted are left alone; stale mounts of hosts that went away are
@@ -287,25 +551,189 @@ Only these comma\-separated Tailscale hostnames.
 Print
 .B {"results": [...], "skipped": [...]}
 instead of text.
-.SS "claude, todo, dispatch"
-Run ClaudeExplorer
-.RB ( claude\-explorer ),
-which now holds these commands, with the same arguments:
-.B tailmon claude
-runs
-.BR claude\-explorer ,
-.B tailmon todo
-runs
-.BR "claude\-explorer todo" ,
+.SS "gate install|approve|status|remove|hashes"
+Let each host approve the scripts
+.B tailmon
+runs on it. Linux, macOS and Android (Termux) hosts; Windows hosts keep your normal login.
+.TP
+.B install
+Log in once with your normal key; create
+.B tailmon\(aqs
+own key
+.RB ( gate_key ,
+default
+.IR ~/.ssh/tailmon_gate )
+here if needed; on each host, copy the gate to
+.IR ~/.local/share/tailmon/gate.py ,
+approve this version\(aqs scripts (monitoring probe, file tool, volume, htop) in
+.IR ~/.config/tailmon/approved ,
+back up
+.I ~/.ssh/authorized_keys
+to
+.I authorized_keys.before\-tailmon
+and add the key to it as
+.BR "restrict,command=\(dqPYTHON GATE\(dq" ,
+with the absolute path of the
+.B python3
+that the host\(aqs login shell finds. Then check that the key reaches the gate, and add the host to
+.BR gate_hosts .
+.TP
+.B approve
+Approve this version\(aqs scripts on the gated hosts (needed after updating
+.BR tailmon ).
+.TP
+.B status
+Ask each gate, with the gate key only, whether it runs this version\(aqs scripts.
+.TP
+.B remove
+Delete the key line and the gate from the hosts and take them out of
+.BR gate_hosts .
+.TP
+.B hashes
+Print the SHA\-256 of this version\(aqs scripts, to approve them by hand.
+.TP
+.BI \-\-hosts " LIST"
+Default: every online Linux, macOS and Android host for
+.BR install ,
+the gated hosts otherwise.
+.PP
+The gate runs a script only when its SHA\-256 is approved. Anything else (a shell, another program, an
+unapproved script) exits with status 77 and is logged in
+.IR ~/.config/tailmon/gate.log ;
+.B restrict
+also forbids forwarding, agent and terminals.
+.B tailmon
+reaches gated hosts with the gate key only
+.RB ( IdentitiesOnly=yes ", " ControlPath=none )
+and a command that starts with
+.BR tailmon\-gate ,
+which only the gate accepts, so a host that lets in another key fails instead of running the script
+unchecked. On a host, its owner can run
+.B gate.py list
+(approved scripts, latest log),
+.BI "gate.py approve " SHA256
+.RI [ name ]
+.SS "lyx FILE.lyx ..."
+Make a LyX document light to open when its figures live on other machines (for example under
+.IR /media/tailscale ).
+Every EPS figure
+.RI ( .eps ", " .epsi ", " .epsf )
+of each file is converted with
+.BR gs (1)
+to
+.IB name .eps.png
+next to the EPS, on the host that holds it: a path under an sshfs mount is converted by that host over
+SSH, so only the PNG crosses the network; other paths are converted locally. The document's
+.B filename
+lines are then pointed at the PNGs. The previous version is kept as
+.IB FILE .lyx~ \fR.\fP
+PNGs that are newer than their EPS are reused. The PNG keeps the physical size of the EPS bounding box,
+so
+.BR width ,
+.B height
 and
-.B tailmon dispatch
-runs
-.BR "claude\-explorer dispatch" .
-The program is looked up on the
+.B scale
+settings are unchanged. A figure that cannot be converted keeps its EPS and is reported; the exit
+status is then 1. The remote hosts need
+.B python3
+and
+.BR gs .
+.TP
+.BI \-\-dpi " N"
+PNG resolution. Default: 150.
+.TP
+.B \-\-force
+Convert again even when the PNG is up to date.
+.TP
+.B \-\-back
+Point the document at the original EPS files again (for print quality), where they still exist.
+.TP
+.BR \-n ", " \-\-dry\-run
+Show what would change; write nothing.
+.TP
+.BR \-q ", " \-\-quiet
+Only the summary, no line per figure.
+.TP
+.B \-\-json
+Print one summary object per file.
+and
+.BI "gate.py revoke " SHA256
+with the
+.B python3
+of the key line.
+.B mount
+keeps using your normal key: SFTP can\(aqt be narrowed down.
+.SS "sharpness"
+Score how well each online Linux or macOS machine is set up for remote work, by running
+.B env\-sharpness.py
+from BorderlineComputing on it (piped over SSH through a login shell, so the machine's own
 .B PATH
-unless
-.B claude_explorer
-is set. See https://github.com/tjyderrien/ClaudeXplorer.
+counts; nothing is installed). Each machine gets a role
+.RB ( workstation ,
+.B server
+or
+.BR hpc ,
+guessed on the machine or set with
+.BR roles ),
+seven category scores, an overall score and the target of its role. Only machines below their
+target get a list of fixes, biggest gain first;
+.B setup\-env.py
+from the same repository applies the fewest of them that clear the target.
+.TP
+.BI \-\-hosts " H1,H2"
+Only score these machines.
+.TP
+.BI \-\-exclude " H3"
+Do not score these machines.
+.TP
+.BI \-\-servers " S1,S2"
+Machines each workstation is checked against (logins, mounts). Default: the online Linux machines, minus itself.
+.TP
+.B \-\-offline
+Skip the network checks on every machine.
+.TP
+.BI \-n " N"
+Fixes to list per machine below its target. Default 5.
+.TP
+.B \-\-json
+Print the full results.
+.SS "version"
+Print this tailmon's version, then the one each online Linux and macOS host has installed, this one
+included: the
+.B tailmon
+its login shell finds, else
+.IR ~/.local/bin/tailmon .
+A host with another version is shown as
+.B older
+or
+.BR newer ;
+a copy from before 1.0 as
+.BR "older than 1.0 (no \-\-version)" .
+.TP
+.BI \-\-hosts " LIST"
+Only these hosts.
+.TP
+.B \-\-json
+Print JSON.
+.SS "completion zsh|bash"
+Print a completion script, so that
+.B tailmon
+followed by Tab lists the subcommands, then their options and arguments (and, after
+.BR \-\-hosts ,
+the Tailscale hostnames). For zsh, add
+.B eval "$(tailmon completion zsh)"
+to
+.I ~/.zshrc
+after
+.BR compinit ;
+for bash, add
+.B eval "$(tailmon completion bash)"
+to
+.IR ~/.bashrc .
+The macOS installer puts the zsh one in
+.IR /usr/local/share/zsh/site\-functions/_tailmon ,
+already on zsh's
+.BR fpath .
 .SH OUTPUT
 For each host the table shows a header line (name, core count, load average) followed by:
 .TP 8
@@ -320,7 +748,7 @@ and swap, from
 .IR /proc/meminfo .
 .TP
 .B GPU
-Per NVIDIA GPU: utilization, memory and temperature, when
+Per NVIDIA GPU: utilization and memory, when
 .BR nvidia\-smi (1)
 is available.
 .TP
@@ -334,6 +762,24 @@ Disk read/write throughput from
 .B HDD
 Usage of local filesystems of at least 1 GiB (ext*, xfs, btrfs, zfs, ...), with inode usage
 when the filesystem reports it, plus a per\-host total.
+.TP
+.B TEMP
+The hottest reading of each temperature sensor chip, from
+.I /sys/class/hwmon
+(or
+.I /sys/class/thermal
+when there is none) and
+.BR nvidia\-smi (1):
+CPU (CPU0, CPU1 per socket), GPU0 ..., disks by name (nvme0, sda) and board chips by driver name.
+Each is compared with the limit the sensor reports (its max, or crit \- 10), else 85\(deC for
+CPUs and GPUs, 65\(deC for disks and 80\(deC for the rest, or the
+.B temp_high
+setting. It is yellow within
+.B temp_warn_margin
+of the limit and red at it; such sensors are also listed, worst first, in a HOT or WARM line at
+the top. SATA disks report a temperature only with the kernel's
+.B drivetemp
+module loaded.
 .TP
 .B TOTAL
 Storage summed over all hosts. Shown only when at most one Linux host is offline or
@@ -350,6 +796,38 @@ Node state, CPU allocation and the job queue from
 and
 .BR squeue (1),
 when installed (refreshed at most every 10 seconds). Hosts reporting the same cluster show it once.
+.TP
+.B POWER
+Each host\(aqs header line shows its power and the energy and cost of 24 hours at that rate (the
+mean of the readings so far in a live view), and a POWER line sums all hosts. The power is read from
+the server\(aqs ACPI power meter, from a laptop\(aqs battery while it discharges, or on macOS from the
+AppleSmartBattery power telemetry; otherwise it is estimated, and marked \(ap: a base for the chassis
+(laptop 4 W, desktop 25 W, server 60 W), the CPUs (their measured draw from RAPL or the zenergy /
+amd_energy drivers when readable, else each package\(aqs rated power, RAPL PL1, scaled by load), 0.15 W
+per GB of RAM, 6 W per hard disk, 2 W per SSD and the GPUs\(aq own reading (NVIDIA, amdgpu), divided by
+0.88 for the power supply. RAPL\(aqs energy counters are root\-only on most kernels. See
+.BR kwh_price ", " currency " and " power
+under
+.BR CONFIGURATION .
+.TP
+.B FLOWS
+With
+.B \-\-flows
+or
+.BR "tailmon flows" :
+one line per pair of hosts that exchanged data, busiest first, with the rate each way and the TCP
+services behind it, as
+.IB service @ server
+(the host that listens). Two sources are merged, from both ends of each link: tailscaled\(aqs byte
+counters per peer (all traffic over the tailnet, WireGuard overhead included), read from its LocalAPI
+socket or with
+.BR "tailscale status \-\-json" ,
+and established TCP sockets from
+.BR "ss \-ti" ,
+which also covers traffic over LAN addresses. No root is needed. Peers that are not probed (macOS,
+phones) appear through the probed hosts they talk to. UDP outside the tailnet, and TCP connections
+opened and closed between two samples, are not seen. tailmon\(aqs own SSH sessions show up too.
+The bar is logarithmic, from 1 KB/s to 1 GB/s.
 .PP
 Bars and percentages are green below 70%, yellow from 70% and red from 90%.
 Colors are only used when standard output is a terminal.
@@ -366,7 +844,11 @@ overrides any of the built\-in defaults:
   "identity": "~/.ssh/id_ed25519",
   "exclude": ["printer\-pi"],
   "sample_seconds": 1.0,
-  "discover_seconds": 30.0
+  "discover_seconds": 30.0,
+  "temp_high": {"disk": 55, "nvme": 70},
+  "temp_warn_margin": 10.0,
+  "gate_key": "~/.ssh/tailmon_gate",
+  "gate_hosts": ["asus", "mac\-mini"]
 }
 .fi
 .RE
@@ -393,17 +875,26 @@ your usual keys or agent.
 .B exclude
 Tailscale hostnames never to probe or search.
 .TP
-.B claude_explorer
-Program run by
-.BR claude ,
-.B todo
-and
-.BR dispatch .
+.B env_sharpness
+Path of BorderlineComputing's
+.B env\-sharpness.py
+for
+.BR sharpness .
 Default
 .BR null :
-.B claude\-explorer
+.B env\-sharpness
 on the
 .BR PATH .
+.TP
+.B roles
+Role per Tailscale hostname for
+.BR sharpness :
+.BR workstation ,
+.B server
+or
+.BR hpc .
+Unlisted machines guess their own.
+.TP
 .TP
 .B sample_seconds
 Measurement window for rates (CPU %, disk and network throughput) in snapshot mode. Default 1.0.
@@ -412,6 +903,40 @@ Measurement window for rates (CPU %, disk and network throughput) in snapshot mo
 In watch mode, how often to re\-run
 .B tailscale status
 to find new or departed hosts. Default 30.0.
+.TP
+.B temp_high
+Temperature limits in \(deC by sensor kind (cpu, gpu, disk, other) or chip name (nvme, coretemp,
+nvidia, acpitz, ...; a chip beats its kind). They replace the limit the sensor reports. Default {}.
+.TP
+.B temp_warn_margin
+A sensor turns yellow this many \(deC below its limit. Default 10.
+.TP
+.B gate_key
+.B tailmon\(aqs
+own SSH key for gated hosts. Default
+.IR ~/.ssh/tailmon_gate .
+.TP
+.B gate_hosts
+Hosts reached through their gate; kept up to date by
+.BR "tailmon gate install" " and " remove .
+Default [].
+.TP
+.B kwh_price
+Price of a kWh, all in, for the electricity cost per 24 hours. Default 6.0.
+.TP
+.B currency
+Its currency. Default "CZK".
+.TP
+.B power
+Power in W of hosts measured by hand (e.g.\& with a plug meter), replacing tailmon\(aqs reading or
+estimate. Default {}.
+.TP
+.B flows
+Show the
+.B FLOWS
+section in the monitor without
+.BR \-\-flows .
+Default false.
 .SH SSH
 .B tailmon
 runs
@@ -431,6 +956,32 @@ Connections use
 (never prompt for a password) and
 .BR StrictHostKeyChecking=accept\-new ,
 so key\-based, non\-interactive access is required.
+.SH EXIT STATUS
+A snapshot exits with status 3 when a temperature sensor is at or above its limit, 0 otherwise.
+.B tailmon version
+exits with status 1 when a host has another version or can't be read.
+.SH VERSIONING
+tailmon's version is
+.IR X.Y ,
+and each release is tagged
+.BR v \fIX.Y\fR.
+.I X
+goes up when a change breaks compatibility: a subcommand or option is removed, renamed or changes meaning, a
+configuration key must be edited, the
+.B \-\-json
+or
+.B \-\-log
+output changes in a way that breaks its readers, or hosts must re\-run
+.BR "tailmon gate install" ;
+.I Y
+then restarts at 0.
+.I Y
+goes up for every other change: new features, options or fields, fixes.
+A changed host script is minor, but gated hosts approve it once with
+.BR "tailmon gate approve" .
+Run the same version on every machine;
+.B tailmon version
+lists those that differ.
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR
@@ -442,6 +993,13 @@ Optional configuration file.
 .TP
 .I ~/.ssh/config
 Per\-host SSH settings, honored as described above.
+.TP
+.I ~/.ssh/tailmon_gate
+The gate key (see
+.BR gate ).
+.TP
+.IR ~/.local/share/tailmon/gate.py ", " ~/.config/tailmon/approved ", " ~/.config/tailmon/gate.log
+On a gated host: the gate, its approved SHA\-256 list and its log.
 .SH REQUIREMENTS
 On the machine running
 .BR tailmon :
@@ -454,12 +1012,23 @@ On each monitored host: Linux with
 .B python3
 3.6 or later on the
 .BR PATH ;
-optionally
+macOS hosts are not monitored, but
+.BR search ", " grep ", " mount ", " volume " and " gate
+work on them with Remote Login on and the Command Line Tools or Homebrew
+.BR python3 ;
+searching protected folders such as
+.I ~/Documents
+needs \(lqAllow full disk access for remote users\(rq in the Remote Login settings.
+Optionally on Linux:
 .BR nvidia\-smi (1),
 .BR who (1),
 .BR sinfo (1)
 and
-.BR squeue (1).
+.BR squeue (1),
+and for
+.BR \-\-flows :
+.BR ss (8)
+(iproute2) and tailscaled.
 .SH EXAMPLES
 .TP
 .B tailmon
@@ -477,8 +1046,29 @@ Machine\-readable snapshot.
 .B tailmon \-w 60 \-\-log m.jsonl \-\-quiet
 Record one sample per host per minute without drawing, e.g.\& from a systemd service.
 .TP
+.B tailmon \-w 5 \-\-alert \(aqnotify\-send \-u critical "$TAILMON_HOST is hot" "$TAILMON_SENSOR $TAILMON_TEMP"\(aq
+Live view with a desktop notification when anything overheats.
+.TP
+.B tailmon flows \-w 2
+Live traffic between the hosts.
+.TP
+.B tailmon htop
+An htop of every host in the browser.
+.TP
+.B tailmon \-w 1 \-\-flows
+The usual live view with the FLOWS section at the bottom.
+.TP
 .B tailmon search /var/log \-\-name \(aq*.log\(aq
 Find log files on every peer.
+.TP
+.B tailmon search Marques \-i
+Files and directories whose name contains
+.B marques
+in any case, under each host's home directory.
+.TP
+.B tailmon search Marques \-i \-\-live
+The same, showing the first 5 results as they come; all of them go to a log in
+.IR ~/.cache/tailmon/ .
 .TP
 .B tailmon grep \(aqERROR|WARN\(aq /var/log \-i
 Grep file contents across the tailnet.
@@ -492,10 +1082,6 @@ Mount the root filesystem of every peer at
 .TP
 .B tailmon umount
 Unmount them again.
-.TP
-.B tailmon claude \-\-by host
-Claude Code sessions on every host, one table per machine (runs
-.BR claude\-explorer ).
 .SH SEE ALSO
 .BR tailscale (1),
 .BR ssh (1),
@@ -503,6 +1089,7 @@ Claude Code sessions on every host, one table per machine (runs
 .BR sshfs (1),
 .BR nvidia\-smi (1),
 .BR sinfo (1),
-.BR squeue (1)
+.BR squeue (1),
+.BR ss (8)
 .SH LICENSE
 MIT.
