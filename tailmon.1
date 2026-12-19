@@ -13,6 +13,16 @@ tailmon \- agentless CPU, GPU, RAM, IO and disk monitor for the machines on a Ta
 .RB [ \-\-hosts
 .IR LIST ]
 .br
+.B tailmon web
+.RB [ \-w
+.IR SEC ]
+.RB [ \-\-hosts
+.IR LIST ]
+.RB [ \-\-bind
+.IR ADDR ]
+.RB [ \-\-token
+.IR TOKEN ]
+.br
 .B tailmon htop
 .RB [ \-w
 .IR SEC ]
@@ -446,6 +456,41 @@ Windows hosts (with the OpenSSH server) are driven through PowerShell and the Co
 Android hosts need Termux with sshd, python and Termux:API, and get their media volume set.
 Takes
 .BR \-\-hosts ", " \-\-exclude " and " \-\-json .
+.SS "web"
+Serve the live dashboard of
+.B \-w
+to a web browser: one card per host with CPU, RAM and GPU bars, sparklines of the last 300 samples
+(CPU, GPU, network, disk IO), storage, logged\-in users and the SLURM queue, and tailnet\-wide totals.
+It is one of three web pages, each its own command and port:
+.B web
+(8767, the dashboard),
+.B htop
+(8766, processes) and
+.B serve
+(8765, volume control); they can run at the same time.
+.TP
+.BR \-w ", " \-\-watch " \fISEC\fR"
+Sample every
+.I SEC
+seconds (default 2).
+.TP
+.BI \-\-bind " ADDR"
+Address to listen on. Default 127.0.0.1, this PC only; give this PC\(aqs Tailscale IP to open it
+from the tailnet, better with
+.BR \-\-token .
+.TP
+.BI \-\-port " PORT"
+Default 8767.
+.TP
+.BI \-\-token " TOKEN"
+Require
+.BI ?token= TOKEN
+or an
+.B X\-Token
+header on every request.
+.TP
+.BI \-\-hosts " LIST"
+Hosts to show.
 .SS "htop"
 Serve a web page with an htop of every online Linux and macOS host, side by side, and open it in a
 browser: per\-core CPU, memory, swap, load, uptime and the busiest processes (PID, USER, PRI, NI, VIRT,
@@ -1051,6 +1096,9 @@ Live view with a desktop notification when anything overheats.
 .TP
 .B tailmon flows \-w 2
 Live traffic between the hosts.
+.TP
+.B tailmon web
+The live dashboard in the browser, at http://localhost:8767/.
 .TP
 .B tailmon htop
 An htop of every host in the browser.

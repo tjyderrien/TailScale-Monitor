@@ -31,8 +31,9 @@ server-1         64 cores  load 0.10 0.07 0.07
 - **Electricity cost.** Each host's power draw and what it costs per 24 h (CZK by default), measured
   by the server's power meter, a laptop's battery or a Mac's power telemetry where there is one, estimated
   otherwise (from the CPUs' measured draw when RAPL is readable).
-- **htop in the browser.** `tailmon htop` opens a page with an htop of every Linux and macOS host side
-  by side: cores, memory, swap and the busiest processes, live.
+- **In the browser.** Three web pages, each its own command and port: `web` (8767), the live dashboard
+  with history, storage and SLURM; `htop` (8766), an htop of every Linux and macOS host side by side; and
+  `serve` (8765), a volume slider per host. See [Web interfaces](#web-interfaces).
 - **Tailnet file tools.** `search` finds files by name and `grep` searches their contents across all
   online Linux and macOS peers, without installing anything on them.
 - **Hosts approve what runs.** `tailmon gate install` gives tailmon its own SSH key, which each host only
@@ -225,6 +226,22 @@ visible too (about 20 KB per host for a snapshot, ~1 KB/s for a live stream).
 Cost on the probed host, measured at one sample per second with ~180 TCP sockets: about 20 ms of CPU per
 sample (2 % of a core), mostly `ss`; it grows with the number of sockets. On a gated host, approve the new
 probe once (`tailmon gate approve`).
+
+### Web interfaces
+
+tailmon has three web pages, each served by its own command on its own port; run any or all of them at once.
+
+| Command | Port | What it shows | Listens on by default | Can change anything? |
+|---|---|---|---|---|
+| [`tailmon web`](#dashboard-in-the-browser) | 8767 | the `-w` dashboard: bars, history sparklines, storage, users, SLURM | `127.0.0.1` | no |
+| [`tailmon htop`](#htop-of-every-host-in-the-browser) | 8766 | an htop of every host: per-core CPU, memory, processes | `127.0.0.1` + this PC's Tailscale IP | no |
+| [`tailmon serve`](#sound-volume) | 8765 | a volume slider and mute button per host, plus a JSON API | every interface (`0.0.0.0`) | yes: the volume |
+
+Which one: `web` to see how busy every host is and how it has been lately, `htop` to see *what* is
+running (command lines included), `serve` to turn the sound up or down from a phone. All three take
+`--port`, `--bind`, `--token` (then open `http://...:PORT/?token=TOKEN`) and `--hosts`. Their defaults
+differ on purpose: `serve` is meant for any device on the LAN, `htop` for the tailnet (command lines can
+hold secrets), `web` for this PC; to open `web` from another machine, give `--bind` this PC's Tailscale IP.
 
 ### Sound volume
 
